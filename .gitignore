@@ -1,0 +1,11 @@
+# build
+/target
+Cargo.lock
+
+# OS
+.DS_Store
+Thumbs.db
+
+# editor
+.vscode
+.idea
