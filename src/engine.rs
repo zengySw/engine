@@ -35,7 +35,6 @@ impl Engine {
         let renderer = Renderer::new(window).await;
         let camera   = Camera::new(glam::Vec3::new(0.0, 90.0, 0.0));
 
-        // Мир — пустой, чанки загрузятся в первом update()
         let world = World::new(42);
 
         (Self { renderer, camera, world, keys: HashSet::new(), focused: false }, event_loop)
@@ -96,7 +95,7 @@ impl Engine {
                             "MyEngine  |  {:.0} fps  |  {:.2} ms  |  xyz: {:.0} {:.0} {:.0}  |  chunks: {}",
                             fps, dt * 1000.0,
                             self.camera.pos.x, self.camera.pos.y, self.camera.pos.z,
-                            self.world.chunks.len(),
+                            self.world.chunk_count(),
                         ));
                         fps_timer   = Instant::now();
                         frame_count = 0;
@@ -104,13 +103,12 @@ impl Engine {
 
                     self.update(dt);
 
-                    match self.renderer.render() {
+                    match self.renderer.render(&self.camera) {
                         Ok(_) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated)
                             => self.renderer.reconfigure(),
                         Err(e) => log::error!("{e}"),
-                    }
-                }
+                    }                }
 
                 _ => {}
             }
@@ -118,7 +116,6 @@ impl Engine {
     }
 
     fn update(&mut self, dt: f32) {
-        // ── Движение ──────────────────────────────────────────
         if self.keys.contains(&KeyCode::KeyW) { self.camera.move_dir(MoveDir::Forward,  dt); }
         if self.keys.contains(&KeyCode::KeyS) { self.camera.move_dir(MoveDir::Backward, dt); }
         if self.keys.contains(&KeyCode::KeyA) { self.camera.move_dir(MoveDir::Left,     dt); }
@@ -126,14 +123,20 @@ impl Engine {
         if self.keys.contains(&KeyCode::Space)     { self.camera.move_dir(MoveDir::Up,   dt); }
         if self.keys.contains(&KeyCode::ShiftLeft) { self.camera.move_dir(MoveDir::Down, dt); }
 
-        // ── Мир: загрузка/выгрузка чанков ────────────────────
         self.world.update(self.camera.pos.x, self.camera.pos.z);
 
-        // Если мир изменился — перезаливаем меш на GPU
-        if self.world.dirty {
-            let chunks: Vec<_> = self.world.all_chunks().collect();
-            self.renderer.upload_chunks_ref(&chunks);
-            self.world.dirty = false;
+        // Удаляем выгруженные чанки из renderer
+        if !self.world.removed.is_empty() {
+            self.renderer.remove_chunks(&self.world.removed);
+            self.world.removed.clear();
+        }
+
+        // Загружаем готовые меши на GPU (по одному за кадр — без фризов)
+        if !self.world.ready_meshes.is_empty() {
+            let batch: Vec<_> = self.world.ready_meshes
+                .drain(..self.world.ready_meshes.len().min(4))
+                .collect();
+            self.renderer.update_chunks(batch);
         }
 
         self.renderer.update_camera(&self.camera);

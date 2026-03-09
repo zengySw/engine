@@ -1,42 +1,37 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::camera::Camera;
-use crate::world::chunk::{Chunk, Vertex};
+use crate::world::chunk::{Vertex, CHUNK_W, CHUNK_D, CHUNK_H};
+use crate::world::world::ChunkMesh;
 
-// ── Uniform — матрица камеры для GPU ─────────────────────────
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
 }
 
-impl CameraUniform {
-    fn from_camera(cam: &Camera, width: u32, height: u32) -> Self {
-        Self {
-            view_proj: cam.view_proj(width, height).to_cols_array_2d(),
-        }
-    }
+struct ChunkBuffer {
+    buf:   wgpu::Buffer,
+    count: u32,
 }
 
 pub struct Renderer {
-    window:        Arc<Window>,
-    surface:       wgpu::Surface<'static>,
-    device:        wgpu::Device,
-    queue:         wgpu::Queue,
-    config:        wgpu::SurfaceConfiguration,
-
-    pipeline:      wgpu::RenderPipeline,
-    depth_texture: wgpu::TextureView,
-
-    cam_buffer:    wgpu::Buffer,
+    window:         Arc<Window>,
+    surface:        wgpu::Surface<'static>,
+    device:         wgpu::Device,
+    queue:          wgpu::Queue,
+    config:         wgpu::SurfaceConfiguration,
+    pipeline:       wgpu::RenderPipeline,
+    depth_texture:  wgpu::TextureView,
+    cam_buffer:     wgpu::Buffer,
     cam_bind_group: wgpu::BindGroup,
 
-    // меш всех чанков (пока один большой буфер)
-    vertex_buffer: Option<wgpu::Buffer>,
-    vertex_count:  u32,
+    // per-chunk буферы
+    chunk_buffers:  HashMap<(i32,i32), ChunkBuffer>,
 }
 
 impl Renderer {
@@ -44,114 +39,89 @@ impl Renderer {
         let window = Arc::new(window);
         let size   = window.inner_size();
 
-        // ── wgpu init ─────────────────────────────────────────
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
+            backends: wgpu::Backends::all(), ..Default::default()
         });
-        let surface = instance
-            .create_surface(Arc::clone(&window))
-            .expect("surface");
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference:   wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await.expect("adapter");
+        let surface = instance.create_surface(Arc::clone(&window)).expect("surface");
+        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference:   wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }).await.expect("adapter");
 
         log::info!("GPU: {}", adapter.get_info().name);
 
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("device"),
-                required_features: wgpu::Features::empty(),
-                required_limits:   wgpu::Limits::default(),
-            }, None)
-            .await.expect("device");
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("device"),
+            required_features: wgpu::Features::empty(),
+            required_limits:   wgpu::Limits::default(),
+        }, None).await.expect("device");
 
         let caps   = surface.get_capabilities(&adapter);
-        let format = caps.formats.iter()
-            .find(|f| f.is_srgb()).copied()
-            .unwrap_or(caps.formats[0]);
+        let format = caps.formats.iter().find(|f| f.is_srgb()).copied().unwrap_or(caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
             usage:        wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width:        size.width.max(1),
             height:       size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: wgpu::PresentMode::AutoNoVsync, // убираем VSync — реальный FPS
             alpha_mode:   caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
 
-        // ── Depth texture ─────────────────────────────────────
         let depth_texture = make_depth_texture(&device, config.width, config.height);
 
-        // ── Camera uniform ────────────────────────────────────
         let cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label:              Some("cam_uniform"),
-            size:               std::mem::size_of::<CameraUniform>() as u64,
-            usage:              wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            label: Some("cam_uniform"),
+            size:  std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label:   Some("cam_bgl"),
+            label: Some("cam_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
-                binding:    0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty:         wgpu::BindingType::Buffer {
-                    ty:                 wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size:   None,
+                binding: 0, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false, min_binding_size: None,
                 },
                 count: None,
             }],
         });
 
         let cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label:   Some("cam_bg"),
-            layout:  &cam_bgl,
+            label: Some("cam_bg"), layout: &cam_bgl,
             entries: &[wgpu::BindGroupEntry {
-                binding:  0,
-                resource: cam_buffer.as_entire_binding(),
+                binding: 0, resource: cam_buffer.as_entire_binding(),
             }],
         });
 
-        // ── Render pipeline ───────────────────────────────────
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label:                Some("pipeline_layout"),
-            bind_group_layouts:   &[&cam_bgl],
-            push_constant_ranges: &[],
+            label: Some("layout"), bind_group_layouts: &[&cam_bgl], push_constant_ranges: &[],
         });
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label:  Some("main_pipeline"),
+            label:  Some("pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module:      &shader,
-                entry_point: "vs_main",
-                buffers:     &[Vertex::desc()],
+                module: &shader, entry_point: "vs_main", buffers: &[Vertex::desc()],
             },
             fragment: Some(wgpu::FragmentState {
-                module:      &shader,
-                entry_point: "fs_main",
+                module: &shader, entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend:      Some(wgpu::BlendState::REPLACE),
+                    format, blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             primitive: wgpu::PrimitiveState {
-                topology:           wgpu::PrimitiveTopology::TriangleList,
-                cull_mode:          Some(wgpu::Face::Back), // back-face culling
-                front_face:         wgpu::FrontFace::Ccw,
+                topology:   wgpu::PrimitiveTopology::TriangleList,
+                cull_mode:  Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -161,87 +131,70 @@ impl Renderer {
                 stencil:             wgpu::StencilState::default(),
                 bias:                wgpu::DepthBiasState::default(),
             }),
-            multisample:   wgpu::MultisampleState::default(),
-            multiview:     None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview:   None,
         });
 
         Self {
             window, surface, device, queue, config,
             pipeline, depth_texture,
             cam_buffer, cam_bind_group,
-            vertex_buffer: None,
-            vertex_count: 0,
+            chunk_buffers: HashMap::new(),
         }
     }
 
-    // ── Загрузить меш чанков на GPU (по ссылкам) ─────────────
-    pub fn upload_chunks_ref(&mut self, chunks: &[&Chunk]) {
-        let mut all_verts: Vec<Vertex> = Vec::new();
-        for chunk in chunks {
-            all_verts.extend(chunk.build_mesh());
-        }
-        self.finish_upload(all_verts);
-    }
-
-    pub fn upload_chunks(&mut self, chunks: &[Chunk]) {
-        let mut all_verts: Vec<Vertex> = Vec::new();
-        for chunk in chunks {
-            all_verts.extend(chunk.build_mesh());
-        }
-
-        self.finish_upload(all_verts);
-    }
-
-    fn finish_upload(&mut self, all_verts: Vec<Vertex>) {
-        if all_verts.is_empty() {
-            self.vertex_buffer = None;
-            self.vertex_count  = 0;
-            return;
-        }
-        self.vertex_count  = all_verts.len() as u32;
-        self.vertex_buffer = Some(
-            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label:    Some("vertex_buffer"),
-                contents: bytemuck::cast_slice(&all_verts),
+    // ── Обновить конкретные чанки ─────────────────────────────
+    pub fn update_chunks(&mut self, meshes: Vec<((i32,i32), ChunkMesh)>) {
+        for (key, mesh) in meshes {
+            if mesh.verts.is_empty() {
+                self.chunk_buffers.remove(&key);
+                continue;
+            }
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label:    Some("chunk_vb"),
+                contents: bytemuck::cast_slice(&mesh.verts),
                 usage:    wgpu::BufferUsages::VERTEX,
-            })
-        );
-        log::info!("chunks uploaded: {} verts", self.vertex_count);
+            });
+            self.chunk_buffers.insert(key, ChunkBuffer {
+                buf,
+                count: mesh.verts.len() as u32,
+            });
+        }
     }
 
-    // ── Обновить матрицу камеры ───────────────────────────────
+    // ── Удалить буферы выгруженных чанков ─────────────────────
+    pub fn remove_chunks(&mut self, keys: &[(i32,i32)]) {
+        for key in keys { self.chunk_buffers.remove(key); }
+    }
+
     pub fn update_camera(&self, cam: &Camera) {
-        let uniform = CameraUniform::from_camera(cam, self.config.width, self.config.height);
-        self.queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&uniform));
+        let u = CameraUniform {
+            view_proj: cam.view_proj(self.config.width, self.config.height).to_cols_array_2d(),
+        };
+        self.queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&u));
     }
 
-    // ── Рендер кадра ─────────────────────────────────────────
-    pub fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
-        let output  = self.surface.get_current_texture()?;
-        let view    = output.texture.create_view(&Default::default());
-
+    pub fn render(&mut self, cam: &Camera) -> Result<(), wgpu::SurfaceError> {
+        let output = self.surface.get_current_texture()?;
+        let view   = output.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(
             &wgpu::CommandEncoderDescriptor { label: Some("frame") }
         );
 
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
+                label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view:           &view,
-                    resolve_target: None,
+                    view: &view, resolve_target: None,
                     ops: wgpu::Operations {
-                        load:  wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.53, g: 0.81, b: 0.98, a: 1.0, // цвет неба
-                        }),
+                        load:  wgpu::LoadOp::Clear(wgpu::Color { r:0.53, g:0.81, b:0.98, a:1. }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view:        &self.depth_texture,
-                    depth_ops:   Some(wgpu::Operations {
-                        load:  wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                    view: &self.depth_texture,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -251,9 +204,26 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.cam_bind_group, &[]);
 
-            if let Some(vb) = &self.vertex_buffer {
-                pass.set_vertex_buffer(0, vb.slice(..));
-                pass.draw(0..self.vertex_count, 0..1);
+            // Frustum culling — пропускаем чанки не в поле зрения
+            let fwd = cam.forward();
+            for (key, cb) in &self.chunk_buffers {
+                // AABB центр чанка
+                let chunk_cx = key.0 as f32 * CHUNK_W as f32 + CHUNK_W as f32 / 2.0;
+                let chunk_cy = CHUNK_H as f32 / 2.0;
+                let chunk_cz = key.1 as f32 * CHUNK_D as f32 + CHUNK_D as f32 / 2.0;
+                let to_chunk = glam::Vec3::new(
+                    chunk_cx - cam.pos.x,
+                    chunk_cy - cam.pos.y,
+                    chunk_cz - cam.pos.z,
+                );
+                let dist = to_chunk.length();
+                // Пропускаем если чанк явно за спиной (dot < 0) и далеко
+                let dot = to_chunk.dot(fwd) / dist.max(0.001);
+                let half_diag = ((CHUNK_W*CHUNK_W + CHUNK_H*CHUNK_H + CHUNK_D*CHUNK_D) as f32).sqrt() / 2.0;
+                if dist > half_diag && dot < -0.3 { continue; }
+
+                pass.set_vertex_buffer(0, cb.buf.slice(..));
+                pass.draw(0..cb.count, 0..1);
             }
         }
 
@@ -262,7 +232,6 @@ impl Renderer {
         Ok(())
     }
 
-    // ── Ресайз ────────────────────────────────────────────────
     pub fn resize(&mut self, w: u32, h: u32) {
         if w == 0 || h == 0 { return; }
         self.config.width  = w;
@@ -276,18 +245,18 @@ impl Renderer {
     }
 
     pub fn window(&self) -> &Window { &self.window }
+    #[allow(dead_code)]
+    pub fn chunk_count(&self) -> usize { self.chunk_buffers.len() }
 }
 
-// ── Depth texture (Z-буфер) ───────────────────────────────────
 fn make_depth_texture(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     device.create_texture(&wgpu::TextureDescriptor {
-        label:           Some("depth"),
-        size:            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count:    1,
-        dimension:       wgpu::TextureDimension::D2,
-        format:          wgpu::TextureFormat::Depth32Float,
-        usage:           wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats:    &[],
+        label: Some("depth"),
+        size:  wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1,
+        dimension:   wgpu::TextureDimension::D2,
+        format:      wgpu::TextureFormat::Depth32Float,
+        usage:       wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
     }).create_view(&Default::default())
 }
